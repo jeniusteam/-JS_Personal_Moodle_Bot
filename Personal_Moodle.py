@@ -53,6 +53,51 @@ COURSES_AJAX_JS = """async () => {
     return courses.map(c => ({ name: c.fullname || "", url: c.viewurl || "" }));
 }"""
 
+# Быстрая параллельная проверка статуса всех заданий курса: вместо открытия отдельной страницы
+# на каждое задание (по очереди, с паузой 1.5 сек) страницы запрашиваются через fetch по 6 штук одновременно.
+ASSIGN_STATUS_JS = """async (urls) => {
+    const results = new Array(urls.length).fill(false);
+    let next = 0;
+    async function worker() {
+        while (true) {
+            const idx = next++;
+            if (idx >= urls.length) return;
+            try {
+                const r = await fetch(urls[idx], { credentials: "same-origin" });
+                const text = await r.text();
+                const doc = new DOMParser().parseFromString(text, "text/html");
+                doc.querySelectorAll("script, style").forEach(e => e.remove());
+                const links = doc.querySelectorAll('a[href*="assignsubmission_file"]');
+                const bodyText = doc.body ? doc.body.textContent : "";
+                results[idx] = links.length > 0 || bodyText.includes('Здано на оцінення') || bodyText.includes('Відповідь надіслано') || bodyText.includes('Оцінено');
+            } catch (e) {
+                results[idx] = false;
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: 6 }, worker));
+    return results;
+}"""
+
+
+async def block_heavy_resources(context):
+    """Не грузим картинки, шрифты и медиа: боту они не нужны, а страницы открываются заметно быстрее."""
+    async def handler(route):
+        if route.request.resource_type in ("image", "font", "media"):
+            await route.abort()
+        else:
+            await route.continue_()
+    await context.route("**/*", handler)
+
+
+async def moodle_login_fast(page, username, password):
+    """Вход в Moodle без фиксированных пауз (click сам дожидается перехода после отправки формы)."""
+    await page.goto("https://moodle.zieit.zp.ua/login/index.php", wait_until="domcontentloaded")
+    await page.fill("#username", username)
+    await page.fill("#password", password)
+    await page.click("#loginbtn")
+    await page.wait_for_load_state("domcontentloaded")
+
 
 async def collect_courses_dom(page):
     """Запасной вариант: читаем карточки со страницы. Сначала пытаемся переключить «Показати 12» → «Усі»."""
@@ -747,45 +792,45 @@ async def show_assignments_page(message_obj, state: FSMContext, course_id: str):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context()
+        await block_heavy_resources(context)
         page = await context.new_page()
 
         try:
-            await page.goto("https://moodle.zieit.zp.ua/login/index.php")
-            await page.fill("#username", username)
-            await page.fill("#password", password)
-            await page.click("#loginbtn")
-            await page.wait_for_timeout(2000)
+            await moodle_login_fast(page, username, password)
 
-            await page.goto(course_url)
-            await page.wait_for_timeout(3000)
+            await page.goto(course_url, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_selector("a[href*='/mod/assign/view.php']", state="attached", timeout=5000)
+            except Exception:
+                pass
 
-            assign_elements = await page.locator("a[href*='/mod/assign/view.php']").all()
-            
+            # Все ссылки на задания собираем одним запросом к странице (а не по одной)
+            raw_links = await page.eval_on_selector_all(
+                "a[href*='/mod/assign/view.php']",
+                "els => els.map(e => ({ name: (e.innerText || '').trim(), url: e.href }))"
+            )
+
             assignments = []
             seen_urls = set()
-            
-            for el in assign_elements:
-                name = (await el.inner_text()).strip()
-                url = await el.get_attribute("href")
+            to_check = []
+
+            for item in raw_links:
+                name = (item.get("name") or "").strip()
+                url = item.get("url")
                 if name and url and url not in seen_urls:
                     seen_urls.add(url)
                     clean_name = name.replace("Завдання", "").strip()
-                    
-                    page_sub = await context.new_page()
-                    is_done = False
-                    try:
-                        await page_sub.goto(url)
-                        await page_sub.wait_for_timeout(1500)
-                        is_done = await page_sub.evaluate("""() => {
-                            let links = document.querySelectorAll('a[href*="assignsubmission_file"]');
-                            let bodyText = document.body.innerText;
-                            return links.length > 0 || bodyText.includes('Здано на оцінення') || bodyText.includes('Відповідь надіслано') || bodyText.includes('Оцінено');
-                        }""")
-                    except:
-                        pass
-                    await page_sub.close()
-                    
-                    assignments.append({"name": clean_name, "id": url.split("id=")[-1], "done": is_done})
+                    assignments.append({"name": clean_name, "id": url.split("id=")[-1], "done": False})
+                    to_check.append(url)
+
+            # Статусы всех заданий проверяем параллельно (раньше — по очереди, по ~2-3 секунды на каждое)
+            if to_check:
+                try:
+                    statuses = await page.evaluate(ASSIGN_STATUS_JS, to_check)
+                    for item, done in zip(assignments, statuses):
+                        item["done"] = bool(done)
+                except Exception:
+                    pass
 
             anim_task.cancel()
             try:
@@ -875,17 +920,17 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context()
+        await block_heavy_resources(context)
         page = await context.new_page()
 
         try:
-            await page.goto("https://moodle.zieit.zp.ua/login/index.php")
-            await page.fill("#username", username)
-            await page.fill("#password", password)
-            await page.click("#loginbtn")
-            await page.wait_for_timeout(2000)
+            await moodle_login_fast(page, username, password)
 
-            await page.goto(assign_url)
-            await page.wait_for_timeout(3000)
+            await page.goto(assign_url, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_selector("#region-main", state="attached", timeout=5000)
+            except Exception:
+                pass
 
             task_data = await page.evaluate("""() => {
                 let main = document.querySelector('#region-main') || document.body;
