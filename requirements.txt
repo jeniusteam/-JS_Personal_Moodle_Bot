@@ -1,2 +1,2 @@
-aiogram>=3.4, <4
-playwright>=1.40
+aiogram>=3.4,<4
+playwright==1.49.0
