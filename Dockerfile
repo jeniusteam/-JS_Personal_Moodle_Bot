@@ -10,5 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && playwright install --with-deps chromium
 
 COPY . .
+RUN chmod +x start.sh
 
-CMD ["sh", "-c", "python -c \"import http.server, os, socketserver, threading; port=int(os.getenv('PORT','10000')); threading.Thread(target=lambda: socketserver.TCPServer(('0.0.0.0', port), http.server.SimpleHTTPRequestHandler).serve_forever(), daemon=True).start(); import time; time.sleep(999999)\" & python Personal_Moodle.py"]
+CMD ["./start.sh"]
