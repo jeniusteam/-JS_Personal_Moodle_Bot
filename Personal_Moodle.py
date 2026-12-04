@@ -29,6 +29,14 @@ class LoginState(StatesGroup):
 class UploadingState(StatesGroup):
     waiting_for_files = State()
 
+
+class MoodleError(Exception):
+    """Ошибка работы с Moodle. key — ключ локализованного текста в TEXTS."""
+    def __init__(self, key):
+        super().__init__(key)
+        self.key = key
+
+
 MAX_INLINE_BUTTONS = 100   # Telegram разрешает максимум 100 кнопок в одной inline-клавиатуре
 
 # Moodle показывает «Мої курси» постранично (по 12 штук). Раньше бот читал только первую страницу,
@@ -79,6 +87,97 @@ ASSIGN_STATUS_JS = """async (urls) => {
     }
     await Promise.all(Array.from({ length: 6 }, worker));
     return results;
+}"""
+
+# Разбор страницы задания. Все «запасные» тексты (нет описания, название по умолчанию и т.д.)
+# передаются из Python (L), чтобы они были на выбранном языке бота.
+TASK_DATA_JS = """(L) => {
+    let main = document.querySelector('#region-main') || document.body;
+
+    let titleEl = main.querySelector('h1') || main.querySelector('.page-header h2') || main.querySelector('h2');
+    let assignTitle = titleEl ? titleEl.innerText.trim() : L.defTitle;
+
+    let introEl = main.querySelector('#intro') || main.querySelector('.activity-description') || main.querySelector('.generalbox');
+    let description = L.noDesc;
+    if (introEl) {
+        let clone = introEl.cloneNode(true);
+        let unwanted = clone.querySelectorAll('.attachments, .fileuploadiso, a[href*="introattachment"], a[href*="pluginfile.php"], img, small, .date');
+        unwanted.forEach(el => el.remove());
+        let textOnly = clone.innerText.trim();
+        let lines = textOnly.split('\\n').map(l => l.trim()).filter(l => {
+            let low = l.toLowerCase();
+            let isDate = low.includes('жовтня') || low.includes('листопада') || low.includes('вересня') ||
+                         low.includes('січня') || low.includes('лютого') || low.includes('березня') ||
+                         low.includes('квітня') || low.includes('травня') || low.includes('червня') ||
+                         low.includes('липня') || low.includes('серпня') || low.includes('грудня');
+            return l.length > 2 && !isDate;
+        });
+        if (lines.length > 0) description = lines.join('\\n');
+    }
+
+    let status_text = "";
+    let rows = main.querySelectorAll('table tr');
+    rows.forEach(r => {
+        let th = r.querySelector('th');
+        let td = r.querySelector('td');
+        if (th && td) {
+            let header = th.innerText.trim();
+            let val = td.innerText.trim();
+            if (header.includes('Статус роботи') || header.includes('Статус оцінення') || header.includes('Оцінка')) {
+                status_text += "▪️ " + header + ": " + val + "\\n";
+            }
+        }
+    });
+    if (!status_text) status_text = L.defStatus;
+
+    let teacher_files = [];
+    let tLinks = main.querySelectorAll('a[href*="introattachment"], a[href*="pluginfile.php"]');
+    tLinks.forEach(link => {
+        let href = link.href;
+        if (!href.includes('assignsubmission_file')) {
+            let url = href;
+            if (!url.includes('forcedownload=1')) {
+                url += (url.includes('?') ? '&' : '?') + 'forcedownload=1';
+            }
+            teacher_files.push({ name: link.innerText.trim() || L.defTeacherFile, url: url });
+        }
+    });
+
+    let uniqueTeacherFiles = [];
+    let seenT = new Set();
+    teacher_files.forEach(f => {
+        if (!seenT.has(f.url) && f.name.length > 2) {
+            seenT.add(f.url);
+            uniqueTeacherFiles.push(f);
+        }
+    });
+
+    let student_files = [];
+    let fileLinks = main.querySelectorAll('a[href*="assignsubmission_file"]');
+    fileLinks.forEach(link => {
+        let url = link.href;
+        if (!url.includes('forcedownload=1')) {
+            url += (url.includes('?') ? '&' : '?') + 'forcedownload=1';
+        }
+        student_files.push({ name: link.innerText.trim() || L.defStudentFile, url: url });
+    });
+
+    let uniqueStudentFiles = [];
+    let seenS = new Set();
+    student_files.forEach(f => {
+        if (!seenS.has(f.url)) {
+            seenS.add(f.url);
+            uniqueStudentFiles.push(f);
+        }
+    });
+
+    return {
+        assign_title: assignTitle,
+        description: description,
+        status_info: status_text,
+        teacher_files: uniqueTeacherFiles,
+        student_files: uniqueStudentFiles
+    };
 }"""
 
 
@@ -289,7 +388,12 @@ TEXTS = {
         "no_courses": "⚠️ <b>Не вдалося знайти доступні курси.</b>",
         "no_tasks": "∅ Схоже, тут поки <b>немає доступних завдань.</b>",
         "tasks_header": "▤ <b>Курс:</b> {course_name}\n\n▸ <b>Доступні завдання:</b>",
-        "default_status": "▪️ <b>Статус роботи:</b> Не здано ▪️ <b>Статус оцінення:</b> Не оцінено",
+        "default_status": "▪️ Статус роботи: Не здано\n▪️ Статус оцінення: Не оцінено",
+        "no_description": "Опис відсутній.",
+        "default_title": "Завдання",
+        "default_course": "Курс Moodle",
+        "default_teacher_file": "Файл завдання",
+        "default_student_file": "Моя робота",
         "task_card": "▤ <b>Курс: {course_name}\n ▸ Завдання:</b> {assign_title}\n ≡ <b>Інформація про завдання:</b>\n<i>{description}</i>\n\n◉ <b>Статус і оцінка:</b>\n{status_info}",
         "teacher_file_single": "↳ <b>Матеріал від викладача:</b>",
         "teacher_file_multi": "↳ Матеріали від викладача:",
@@ -300,14 +404,26 @@ TEXTS = {
         "btn_delete_work": "🗑 Видалити роботу",
         "btn_back_tasks": "⬅️ Назад до завдань",
         "btn_back_task": "⬅️ Назад до завдання",
+        "btn_send_work": "✅ Надіслати роботу",
+        "btn_cancel": "❌ Скасувати",
+        "btn_yes_delete": "✅ Так, видалити",
+        "btn_delete_file": "❌ Видалити: {name}",
         "upload_prompt": "📤 <b>Відправка файлів:</b> Файли ще не додані.\n\nНадішліть сюди один або кілька файлів: документи, фотографії, архіви та інші матеріали.\n\n<i>Коли закінчите, натисніть кнопку відправки</i> 👇",
-        "file_deleted": "🗑 <b>Файл {filename} видалено зі списку.</b>",
-        "no_files": "⚠️ <b>Ви не прикріпили жодного файлу!</b>",
+        "upload_added": "📤 <b>Відправка файлів:</b> Додано файлів: <b>{count}</b>\n\n{files}\n\nНатисніть кнопку нижче, щоб видалити непотрібний файл, або надішліть наступний:",
+        "no_files_yet": "Файли ще не додані.",
+        "file_deleted": "🗑 Файл {filename} видалено зі списку.",
+        "no_files": "⚠️ Ви не прикріпили жодного файлу!",
         "upload_success": "🎉 <b>Робота успішно надіслана в Moodle!</b>",
         "upload_error": "❌ <b>Не вийшло відправити файли.</b>",
         "del_confirm": "⚠️ <b>Ви впевнені, що хочете видалити свою роботу?</b>",
         "del_error_moodle": "❌ <b>Не вдалося підтвердити видалення роботи в Moodle.</b>",
-        "del_error": "⚠️ <b>Не вийшло видалити роботу.</b>"
+        "del_error": "⚠️ <b>Не вийшло видалити роботу.</b>",
+        "err_submit_login": "Не вдалося увійти в Moodle",
+        "err_form_closed": "Форма завантаження недоступна (термін здачі вийшов або здачу закрито)",
+        "err_no_files_shown": "Після збереження Moodle не показав завантажені файли",
+        "err_login": "⚠️ Помилка входу: {e}",
+        "err_course": "❌ <b>Не вдалося відкрити курс.</b>",
+        "err_generic": "⚠️ Помилка: {e}"
     },
     "ru": {
         "btn_login": "◈ Войти в аккаунт",
@@ -394,12 +510,12 @@ TEXTS = {
             "<blockquote>▸ Чтобы сменить язык бота, отправьте команду <b>/language</b> или нажмите кнопку <b>«🌐 Поменять язык»</b> в меню бота.\n"
             "▸ Бот предложит список доступных языков.\n"
             "▸ Выберите подходящий вариант, после чего язык интерфейса автоматически изменится.\n"
-            "✅ После успешного изменения языка бот отправлит соответствующее уведомление.</blockquote>\n\n"
+            "✅ После успешного изменения языка бот отправит соответствующее уведомление.</blockquote>\n\n"
             "©️ JeniusTeam"
         ),
         "team_info": (
             "✳️ <b>JeniusTeam</b>\n\n"
-            "<b>JeniusTeam</b> — анонимная команда IT-розработчиков. Наши направления:\n"
+            "<b>JeniusTeam</b> — анонимная команда IT-разработчиков. Наши направления:\n"
             "<blockquote>▸ 🌐 Разработка веб-сайтов.\n"
             "▸ 🤖 Создание и поддержка Telegram-ботов.\n"
             "▸ ⚙️ Разработка программного обеспечения.\n"
@@ -426,7 +542,12 @@ TEXTS = {
         "no_courses": "⚠️ <b>Не удалось найти доступные курсы.</b>",
         "no_tasks": "∅ Похоже, здесь пока <b>нет доступных заданий.</b>",
         "tasks_header": "▤ <b>Курс:</b> {course_name}\n\n▸ <b>Доступные задания:</b>",
-        "default_status": "▪️ <b>Статус роботи:</b> Не сдано ▪️ <b>Статус оцінення:</b> Не оцінено",
+        "default_status": "▪️ Статус работы: Не сдано\n▪️ Статус оценивания: Не оценено",
+        "no_description": "Описание отсутствует.",
+        "default_title": "Задание",
+        "default_course": "Курс Moodle",
+        "default_teacher_file": "Файл задания",
+        "default_student_file": "Моя работа",
         "task_card": "▤ <b>Курс: {course_name}\n▸ Задание:</b> {assign_title}\n≡ <b>Информация о задании:</b>\n<i>{description}</i>\n\n◉ <b>Статус и оценка:</b>\n{status_info}",
         "teacher_file_single": "↳ <b>Материал от преподавателя:</b>",
         "teacher_file_multi": "↳ Материалы от преподавателя:",
@@ -437,14 +558,26 @@ TEXTS = {
         "btn_delete_work": "🗑 Удалить работу",
         "btn_back_tasks": "⬅️ Назад к заданиям",
         "btn_back_task": "⬅️ Назад к заданию",
+        "btn_send_work": "✅ Отправить работу",
+        "btn_cancel": "❌ Отменить",
+        "btn_yes_delete": "✅ Да, удалить",
+        "btn_delete_file": "❌ Удалить: {name}",
         "upload_prompt": "📤 <b>Отправка файлов:</b> Файлы еще не добавлены.\n\nОтправьте сюда один или несколько файлов: документы, фотографии, архивы и другие материалы.\n\n<i>Когда закончите, нажмите кнопку отправки</i> 👇",
-        "file_deleted": "🗑 <b>Файл {filename} удалён из списка.</b>",
-        "no_files": "⚠️ <b>Вы не прикрепили ни одного файла!</b>",
+        "upload_added": "📤 <b>Отправка файлов:</b> Добавлено файлов: <b>{count}</b>\n\n{files}\n\nНажмите на кнопку ниже, чтобы удалить ненужный файл, или отправьте следующий:",
+        "no_files_yet": "Файлы еще не добавлены.",
+        "file_deleted": "🗑 Файл {filename} удалён из списка.",
+        "no_files": "⚠️ Вы не прикрепили ни одного файла!",
         "upload_success": "🎉 <b>Работа успешно отправлена в Moodle!</b>",
         "upload_error": "❌ <b>Не получилось отправить файлы.</b>",
         "del_confirm": "⚠️ <b>Вы уверены, что хотите удалить свою работу?</b>",
         "del_error_moodle": "❌ <b>Не удалось подтвердить удаление работы в Moodle.</b>",
-        "del_error": "⚠️ <b>Не получилось удалить работу.</b>"
+        "del_error": "⚠️ <b>Не получилось удалить работу.</b>",
+        "err_submit_login": "Не удалось войти в Moodle",
+        "err_form_closed": "Форма загрузки недоступна (срок сдачи вышел или сдача закрыта)",
+        "err_no_files_shown": "После сохранения Moodle не показал загруженные файлы",
+        "err_login": "⚠️ Ошибка входа: {e}",
+        "err_course": "❌ <b>Не удалось открыть курс.</b>",
+        "err_generic": "⚠️ Ошибка: {e}"
     }
 }
 
@@ -462,6 +595,22 @@ def get_kb(lang="uk"):
 
 def get_user_lang(state_data):
     return state_data.get("lang", "uk")
+
+
+def back_to_task_kb(t, assign_id):
+    """Одна кнопка «Назад до завдання»."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t["btn_back_task"], callback_data=f"assign_{assign_id}")]
+    ])
+
+
+async def safe_delete_messages(bot, chat_id, msg_ids):
+    for m_id in msg_ids or []:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=m_id)
+        except Exception:
+            pass
+
 
 @dp.message(F.text.in_(["⇥ Выйти из аккаунта", "⇥ Вийти з акаунта"]))
 @dp.message(Command("exit"))
@@ -724,7 +873,7 @@ async def process_credentials(message: Message, state: FSMContext):
         except Exception as e:
             anim_task.cancel()
             try:
-                await status_msg.edit_text(f"⚠️ Ошибка входа: {e}")
+                await status_msg.edit_text(t["err_login"].format(e=e))
             except:
                 pass
             await state.clear()
@@ -776,7 +925,7 @@ async def show_assignments_page(message_obj, state: FSMContext, course_id: str):
             pass
     await state.update_data(task_msg_ids=[])
 
-    course_name = "Курс Moodle"
+    course_name = t["default_course"]
     for name, cid in courses_cache.items():
         if cid == course_id:
             course_name = name
@@ -859,14 +1008,14 @@ async def show_assignments_page(message_obj, state: FSMContext, course_id: str):
             keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
 
             msg = await message_obj.answer(
-                t["tasks_header"].format(course_name=course_name),
+                t["tasks_header"].format(course_name=html.escape(course_name)),
                 reply_markup=keyboard, parse_mode="HTML"
             )
             await state.update_data(task_msg_ids=[msg.message_id])
 
         except Exception as e:
             anim_task.cancel()
-            await message_obj.answer(f"❌ <b>Не удалось открыть курс.</b>", reply_markup=get_kb(lang), parse_mode="HTML")
+            await message_obj.answer(t["err_course"], reply_markup=get_kb(lang), parse_mode="HTML")
         finally:
             await browser.close()
 
@@ -898,28 +1047,28 @@ async def back_to_assignments_list(callback: CallbackQuery, state: FSMContext):
         return
     await show_assignments_page(callback.message, state, course_id)
 
-@dp.callback_query(F.data.startswith("assign_"))
-async def process_assignment_selection(callback: CallbackQuery, state: FSMContext):
-    assign_id = callback.data.split("_")[1]
+
+async def show_assignment(message_obj, state: FSMContext, assign_id: str):
+    """Показывает карточку задания (описание, статус, файлы, кнопки действий).
+    Принимает объект сообщения (а не CallbackQuery), чтобы его можно было вызывать откуда угодно."""
     assign_url = f"https://moodle.zieit.zp.ua/mod/assign/view.php?id={assign_id}"
-    
+
     data = await state.get_data()
     lang = get_user_lang(data)
     t = TEXTS[lang]
     username = data.get("username")
     password = data.get("password")
-    course_name = data.get("current_course_name", "Курс Moodle")
+    course_name = data.get("current_course_name", t["default_course"])
 
     await state.update_data(current_assign_id=assign_id)
     # Если пользователь нажал «Отменить» во время загрузки файлов, выходим из режима загрузки
     await state.set_state(None)
-    
-    try:
-        await callback.message.delete()
-    except:
-        pass
 
-    loading_msg = await callback.message.answer(f"{t['anim_load_task']}\n\n", parse_mode="HTML")
+    # Убираем все ранее показанные сообщения этого задания (карточка, файлы, итог отправки)
+    await safe_delete_messages(message_obj.bot, message_obj.chat.id, data.get("task_msg_ids", []))
+    await state.update_data(task_msg_ids=[])
+
+    loading_msg = await message_obj.answer(f"{t['anim_load_task']}\n\n", parse_mode="HTML")
     anim_task = asyncio.create_task(run_animation(loading_msg, t['anim_load_task']))
     sent_msg_ids = [loading_msg.message_id]
 
@@ -938,94 +1087,13 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
             except Exception:
                 pass
 
-            task_data = await page.evaluate("""() => {
-                let main = document.querySelector('#region-main') || document.body;
-                
-                let titleEl = main.querySelector('h1') || main.querySelector('.page-header h2') || main.querySelector('h2');
-                let assignTitle = titleEl ? titleEl.innerText.trim() : "Задание";
-
-                let introEl = main.querySelector('#intro') || main.querySelector('.activity-description') || main.querySelector('.generalbox');
-                let description = "Описание отсутствует.";
-                if (introEl) {
-                    let clone = introEl.cloneNode(true);
-                    let unwanted = clone.querySelectorAll('.attachments, .fileuploadiso, a[href*="introattachment"], a[href*="pluginfile.php"], img, small, .date');
-                    unwanted.forEach(el => el.remove());
-                    let textOnly = clone.innerText.trim();
-                    let lines = textOnly.split('\\n').map(l => l.trim()).filter(l => {
-                        let low = l.toLowerCase();
-                        let isDate = low.includes('жовтня') || low.includes('листопада') || low.includes('вересня') || 
-                                     low.includes('січня') || low.includes('лютого') || low.includes('березня') || 
-                                     low.includes('квітня') || low.includes('травня') || low.includes('червня') || 
-                                     low.includes('липня') || low.includes('серпня') || low.includes('грудня');
-                        return l.length > 2 && !isDate;
-                    });
-                    if (lines.length > 0) description = lines.join('\\n');
-                }
-
-                let status_text = "";
-                let rows = main.querySelectorAll('table tr');
-                rows.forEach(r => {
-                    let th = r.querySelector('th');
-                    let td = r.querySelector('td');
-                    if (th && td) {
-                        let header = th.innerText.trim();
-                        let val = td.innerText.trim();
-                        if (header.includes('Статус роботи') || header.includes('Статус оцінення') || header.includes('Оцінка')) {
-                            status_text += "▪️ " + header + ": " + val + "\\n";
-                        }
-                    }
-                });
-                if (!status_text) status_text = "▪️ Статус роботи: Не здано\\n▪️ Статус оцінення: Не оцінено";
-
-                let teacher_files = [];
-                let tLinks = main.querySelectorAll('a[href*="introattachment"], a[href*="pluginfile.php"]');
-                tLinks.forEach(link => {
-                    let href = link.href;
-                    if (!href.includes('assignsubmission_file')) {
-                        let url = href;
-                        if (!url.includes('forcedownload=1')) {
-                            url += (url.includes('?') ? '&' : '?') + 'forcedownload=1';
-                        }
-                        teacher_files.push({ name: link.innerText.trim() || "Файл задания", url: url });
-                    }
-                });
-
-                let uniqueTeacherFiles = [];
-                let seenT = new Set();
-                teacher_files.forEach(f => {
-                    if (!seenT.has(f.url) && f.name.length > 2) {
-                        seenT.add(f.url);
-                        uniqueTeacherFiles.push(f);
-                    }
-                });
-
-                let student_files = [];
-                let fileLinks = main.querySelectorAll('a[href*="assignsubmission_file"]');
-                fileLinks.forEach(link => {
-                    let url = link.href;
-                    if (!url.includes('forcedownload=1')) {
-                        url += (url.includes('?') ? '&' : '?') + 'forcedownload=1';
-                    }
-                    student_files.push({ name: link.innerText.trim() || "Моя работа", url: url });
-                });
-
-                let uniqueStudentFiles = [];
-                let seenS = new Set();
-                student_files.forEach(f => {
-                    if (!seenS.has(f.url)) {
-                        seenS.add(f.url);
-                        uniqueStudentFiles.push(f);
-                    }
-                });
-
-                return {
-                    assign_title: assignTitle,
-                    description: description,
-                    status_info: status_text,
-                    teacher_files: uniqueTeacherFiles,
-                    student_files: uniqueStudentFiles
-                };
-            }""")
+            task_data = await page.evaluate(TASK_DATA_JS, {
+                "defTitle": t["default_title"],
+                "noDesc": t["no_description"],
+                "defStatus": t["default_status"],
+                "defTeacherFile": t["default_teacher_file"],
+                "defStudentFile": t["default_student_file"],
+            })
 
             anim_task.cancel()
             try:
@@ -1035,12 +1103,12 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
                 pass
             
             full_msg = t["task_card"].format(
-                course_name=course_name,
-                assign_title=task_data['assign_title'],
-                description=task_data['description'],
-                status_info=task_data['status_info']
+                course_name=html.escape(course_name),
+                assign_title=html.escape(task_data['assign_title']),
+                description=html.escape(task_data['description']),
+                status_info=html.escape(task_data['status_info'])
             )
-            msg_main = await callback.message.answer(full_msg, parse_mode="HTML")
+            msg_main = await message_obj.answer(full_msg, parse_mode="HTML")
             sent_msg_ids.append(msg_main.message_id)
 
             t_files = task_data["teacher_files"]
@@ -1050,16 +1118,16 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
                     caption = t["teacher_file_multi"] if idx == 0 else None
                     media_group.append(InputMediaDocument(media=URLInputFile(tf["url"], filename=tf["name"]), caption=caption))
                 try:
-                    res_msgs = await callback.message.answer_media_group(media=media_group)
+                    res_msgs = await message_obj.answer_media_group(media=media_group)
                     for rm in res_msgs:
                         sent_msg_ids.append(rm.message_id)
                 except Exception:
                     for tf in t_files:
-                        rm = await callback.message.answer_document(URLInputFile(tf["url"], filename=tf["name"]))
+                        rm = await message_obj.answer_document(URLInputFile(tf["url"], filename=tf["name"]))
                         sent_msg_ids.append(rm.message_id)
             elif len(t_files) == 1:
                 try:
-                    rm = await callback.message.answer_document(
+                    rm = await message_obj.answer_document(
                         URLInputFile(t_files[0]["url"], filename=t_files[0]["name"]),
                         caption=t["teacher_file_single"], parse_mode="HTML"
                     )
@@ -1074,16 +1142,16 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
                     caption = t["student_file_multi"] if idx == 0 else None
                     media_group.append(InputMediaDocument(media=URLInputFile(sf["url"], filename=sf["name"]), caption=caption))
                 try:
-                    res_msgs = await callback.message.answer_media_group(media=media_group)
+                    res_msgs = await message_obj.answer_media_group(media=media_group)
                     for rm in res_msgs:
                         sent_msg_ids.append(rm.message_id)
                 except Exception:
                     for sf in s_files:
-                        rm = await callback.message.answer_document(URLInputFile(sf["url"], filename=sf["name"]))
+                        rm = await message_obj.answer_document(URLInputFile(sf["url"], filename=sf["name"]))
                         sent_msg_ids.append(rm.message_id)
             elif len(s_files) == 1:
                 try:
-                    rm = await callback.message.answer_document(
+                    rm = await message_obj.answer_document(
                         URLInputFile(s_files[0]["url"], filename=s_files[0]["name"]),
                         caption=t["student_file_single"], parse_mode="HTML"
                     )
@@ -1102,26 +1170,41 @@ async def process_assignment_selection(callback: CallbackQuery, state: FSMContex
             buttons.append([InlineKeyboardButton(text=t["btn_back_tasks"], callback_data="back_to_assignments")])
             
             keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
-            msg_actions = await callback.message.answer(t["actions_prompt"], reply_markup=keyboard, parse_mode="HTML")
+            msg_actions = await message_obj.answer(t["actions_prompt"], reply_markup=keyboard, parse_mode="HTML")
             sent_msg_ids.append(msg_actions.message_id)
 
             await state.update_data(task_msg_ids=sent_msg_ids)
 
         except Exception as e:
             anim_task.cancel()
-            await callback.message.answer(f"⚠️ Ошибка: {e}", parse_mode="HTML")
+            await message_obj.answer(t["err_generic"].format(e=e))
         finally:
             await browser.close()
 
-def get_upload_keyboard(files_list, assign_id):
+
+@dp.callback_query(F.data.startswith("assign_"))
+async def process_assignment_selection(callback: CallbackQuery, state: FSMContext):
+    assign_id = callback.data.split("_")[1]
+    try:
+        await callback.message.delete()
+    except:
+        pass
+    await show_assignment(callback.message, state, assign_id)
+
+
+def get_upload_keyboard(files_list, assign_id, t):
     buttons = []
     for idx, f in enumerate(files_list):
         short_name = f['file_name'] if len(f['file_name']) < 22 else f['file_name'][:20] + "..."
-        buttons.append([InlineKeyboardButton(text=f"❌ Удалить: {short_name}", callback_data=f"delfile_{idx}")])
+        buttons.append([InlineKeyboardButton(text=t["btn_delete_file"].format(name=short_name), callback_data=f"delfile_{idx}")])
     
-    buttons.append([InlineKeyboardButton(text="✅ Отправить работу", callback_data="finish_upload")])
-    buttons.append([InlineKeyboardButton(text="❌ Отменить", callback_data=f"assign_{assign_id}")])
+    buttons.append([InlineKeyboardButton(text=t["btn_send_work"], callback_data="finish_upload")])
+    buttons.append([InlineKeyboardButton(text=t["btn_cancel"], callback_data=f"assign_{assign_id}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def build_upload_text(files_list, t):
+    files_text = "\n".join([f"• <code>{html.escape(f['file_name'])}</code>" for f in files_list]) if files_list else t["no_files_yet"]
+    return t["upload_added"].format(count=len(files_list), files=files_text)
 
 @dp.callback_query(F.data.startswith("upload_"))
 async def start_upload_process(callback: CallbackQuery, state: FSMContext):
@@ -1142,8 +1225,8 @@ async def start_upload_process(callback: CallbackQuery, state: FSMContext):
     await state.set_state(UploadingState.waiting_for_files)
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Отправить работу", callback_data="finish_upload")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data=f"assign_{assign_id}")]
+        [InlineKeyboardButton(text=t["btn_send_work"], callback_data="finish_upload")],
+        [InlineKeyboardButton(text=t["btn_cancel"], callback_data=f"assign_{assign_id}")]
     ])
     msg = await callback.message.answer(t["upload_prompt"], reply_markup=keyboard, parse_mode="HTML")
     try:
@@ -1155,6 +1238,8 @@ async def start_upload_process(callback: CallbackQuery, state: FSMContext):
 @dp.message(UploadingState.waiting_for_files, F.document | F.photo)
 async def collect_uploaded_files(message: Message, state: FSMContext):
     data = await state.get_data()
+    lang = get_user_lang(data)
+    t = TEXTS[lang]
     files_list = data.get("upload_files", [])
     last_msg_id = data.get("last_upload_msg_id")
     assign_id = data.get("current_assign_id")
@@ -1184,12 +1269,9 @@ async def collect_uploaded_files(message: Message, state: FSMContext):
             except:
                 pass
 
-        keyboard = get_upload_keyboard(files_list, assign_id)
-        files_text = "\n".join([f"• <code>{html.escape(f['file_name'])}</code>" for f in files_list])
+        keyboard = get_upload_keyboard(files_list, assign_id, t)
         new_msg = await message.answer(
-            f"📤 <b>Отправка файлов:</b> Добавлено файлов: <b>{len(files_list)}</b>\n\n"
-            f"{files_text}\n\n"
-            f"Нажмите на кнопку ниже, чтобы удалить ненужный файл, или отправьте следующий:",
+            build_upload_text(files_list, t),
             reply_markup=keyboard, parse_mode="HTML"
         )
         await state.update_data(last_upload_msg_id=new_msg.message_id)
@@ -1208,18 +1290,15 @@ async def delete_collected_file(callback: CallbackQuery, state: FSMContext):
         await state.update_data(upload_files=files_list)
         await callback.answer(t["file_deleted"].format(filename=removed['file_name']))
 
-    keyboard = get_upload_keyboard(files_list, assign_id)
-    files_text = "\n".join([f"• <code>{html.escape(f['file_name'])}</code>" for f in files_list]) if files_list else "Файлы еще не добавлены."
+    keyboard = get_upload_keyboard(files_list, assign_id, t)
 
     await callback.message.edit_text(
-        f"📤 <b>Отправка файлов:</b> Добавлено файлов: <b>{len(files_list)}</b>\n\n"
-        f"{files_text}\n\n"
-        f"Нажмите на кнопку ниже, чтобы удалить ненужный файл, или отправьте следующий:",
+        build_upload_text(files_list, t),
         reply_markup=keyboard, parse_mode="HTML"
     )
 
 
-async def moodle_submit_files(username, password, assign_id, paths):
+async def moodle_submit_files(username, password, assign_id, paths, default_name="file"):
     """Загружает файлы в задание Moodle. Возвращает список сданных файлов или кидает исключение."""
     base = "https://moodle.zieit.zp.ua"
     view_url = f"{base}/mod/assign/view.php?id={assign_id}"
@@ -1234,14 +1313,14 @@ async def moodle_submit_files(username, password, assign_id, paths):
 
             await moodle_login_fast(page, username, password)
             if "/login/" in page.url:
-                raise RuntimeError("Не удалось войти в Moodle")
+                raise MoodleError("err_submit_login")
 
             # Сразу открываем форму «Здати роботу», без поиска кнопки
             await page.goto(view_url + "&action=editsubmission", wait_until="domcontentloaded")
             try:
                 await page.wait_for_selector(".filemanager .fp-btn-add a", timeout=15000)
             except Exception:
-                raise RuntimeError("Форма загрузки недоступна (срок сдачи вышел или сдача закрыта)")
+                raise MoodleError("err_form_closed")
 
             for path in paths:
                 name = os.path.basename(path)
@@ -1299,10 +1378,11 @@ async def moodle_submit_files(username, password, assign_id, paths):
 
             submitted = await page.eval_on_selector_all(
                 'a[href*="assignsubmission_file"]',
-                """els => els.map(e => ({
-                    name: (e.innerText || '').trim() || 'Работа',
+                """(els, defName) => els.map(e => ({
+                    name: (e.innerText || '').trim() || defName,
                     url: e.href + (e.href.includes('forcedownload=1') ? '' : (e.href.includes('?') ? '&' : '?') + 'forcedownload=1')
-                }))"""
+                }))""",
+                default_name
             )
             uniq, seen = [], set()
             for f in submitted:
@@ -1311,7 +1391,7 @@ async def moodle_submit_files(username, password, assign_id, paths):
                     uniq.append(f)
 
             if not uniq:
-                raise RuntimeError("После сохранения Moodle не показал загруженные файлы")
+                raise MoodleError("err_no_files_shown")
             return uniq
 
         except Exception:
@@ -1323,6 +1403,45 @@ async def moodle_submit_files(username, password, assign_id, paths):
             raise
         finally:
             await browser.close()
+
+
+async def send_submitted_files(message_obj, files, t, keyboard):
+    """Отправляет сданные файлы. Кнопка «Назад до завдання» прикрепляется прямо к сообщению с файлом.
+    У альбома (несколько файлов) кнопок быть не может, поэтому после него идёт подпись с кнопкой.
+    Возвращает id отправленных сообщений."""
+    ids = []
+
+    if len(files) == 1:
+        try:
+            rm = await message_obj.answer_document(
+                URLInputFile(files[0]["url"], filename=files[0]["name"]),
+                caption=t["student_file_single"], reply_markup=keyboard, parse_mode="HTML"
+            )
+            ids.append(rm.message_id)
+            return ids
+        except Exception:
+            pass
+    elif len(files) > 1:
+        media_group = [
+            InputMediaDocument(media=URLInputFile(sf["url"], filename=sf["name"]))
+            for sf in files
+        ]
+        try:
+            res_msgs = await message_obj.answer_media_group(media=media_group)
+            ids.extend(rm.message_id for rm in res_msgs)
+        except Exception:
+            for sf in files:
+                try:
+                    rm = await message_obj.answer_document(URLInputFile(sf["url"], filename=sf["name"]))
+                    ids.append(rm.message_id)
+                except Exception:
+                    pass
+
+    # Подпись с кнопкой (для альбома, а также если файл не удалось отправить)
+    label = t["student_file_multi"] if len(files) > 1 else t["student_file_single"]
+    rm = await message_obj.answer(label, reply_markup=keyboard, parse_mode="HTML")
+    ids.append(rm.message_id)
+    return ids
 
 
 @dp.callback_query(F.data == "finish_upload", UploadingState.waiting_for_files)
@@ -1359,7 +1478,9 @@ async def finish_upload_process(callback: CallbackQuery, state: FSMContext):
             await bot.download(file, destination=local_path)
             saved_paths.append(local_path)
 
-        submitted_files = await moodle_submit_files(username, password, assign_id, saved_paths)
+        submitted_files = await moodle_submit_files(
+            username, password, assign_id, saved_paths, default_name=t["default_student_file"]
+        )
 
         anim_task.cancel()
         await state.set_state(None)
@@ -1368,37 +1489,29 @@ async def finish_upload_process(callback: CallbackQuery, state: FSMContext):
         except:
             pass
 
-        await callback.message.answer(t["upload_success"], reply_markup=get_kb(lang), parse_mode="HTML")
+        sent_ids = []
+        msg_ok = await callback.message.answer(t["upload_success"], reply_markup=get_kb(lang), parse_mode="HTML")
+        sent_ids.append(msg_ok.message_id)
 
-        if len(submitted_files) > 1:
-            media_group = []
-            for idx, sf in enumerate(submitted_files):
-                caption = t["student_file_multi"] if idx == 0 else None
-                media_group.append(InputMediaDocument(media=URLInputFile(sf["url"], filename=sf["name"]), caption=caption))
-            try:
-                await callback.message.answer_media_group(media=media_group)
-            except Exception:
-                for sf in submitted_files:
-                    await callback.message.answer_document(URLInputFile(sf["url"], filename=sf["name"]))
-        elif len(submitted_files) == 1:
-            try:
-                await callback.message.answer_document(
-                    URLInputFile(submitted_files[0]["url"], filename=submitted_files[0]["name"]),
-                    caption=t["student_file_single"], parse_mode="HTML"
-                )
-            except Exception:
-                pass
+        # Кнопка «Назад до завдання» — под сообщением «Ваш відправлений файл», без отдельного сообщения «Що Ви хочете зробити?»
+        sent_ids.extend(
+            await send_submitted_files(callback.message, submitted_files, t, back_to_task_kb(t, assign_id))
+        )
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t["btn_back_task"], callback_data=f"assign_{assign_id}")]])
-        await callback.message.answer(t["actions_prompt"], reply_markup=keyboard, parse_mode="HTML")
+        # Запоминаем все сообщения, чтобы убрать их при возврате к заданию
+        await state.update_data(task_msg_ids=sent_ids)
 
     except Exception as e:
         anim_task.cancel()
         logging.exception("Ошибка отправки работы в Moodle")
+        if isinstance(e, MoodleError):
+            err_text = t.get(e.key, str(e))
+        else:
+            err_text = str(e)
         try:
             await callback.message.edit_text(
-                f"{t['upload_error']}\n<i>{html.escape(str(e))[:200]}</i>",
-                reply_markup=get_upload_keyboard(files_list, assign_id),
+                f"{t['upload_error']}\n<i>{html.escape(err_text)[:200]}</i>",
+                reply_markup=get_upload_keyboard(files_list, assign_id, t),
                 parse_mode="HTML"
             )
         except Exception:
@@ -1413,13 +1526,83 @@ async def confirm_delete_assignment(callback: CallbackQuery, state: FSMContext):
     t = TEXTS[lang]
     assign_id = callback.data.split("_")[1]
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"deldone_{assign_id}")],
-        [InlineKeyboardButton(text="❌ Отменить", callback_data=f"assign_{assign_id}")]
+        [InlineKeyboardButton(text=t["btn_yes_delete"], callback_data=f"deldone_{assign_id}")],
+        [InlineKeyboardButton(text=t["btn_cancel"], callback_data=f"assign_{assign_id}")]
     ])
     await callback.message.edit_text(
         t["del_confirm"],
         reply_markup=keyboard, parse_mode="HTML"
     )
+
+
+async def moodle_remove_submission(username, password, assign_id):
+    """Удаляет сданную работу в Moodle и проверяет, что файлов в задании действительно не осталось."""
+    base = "https://moodle.zieit.zp.ua"
+    view_url = f"{base}/mod/assign/view.php?id={assign_id}"
+
+    remove_re = re.compile(
+        r"Видалити подання|Видалити завдання|Видалити роботу|Видалити відповідь|Remove submission|Удалить ответ",
+        re.I
+    )
+    confirm_re = re.compile(r"^\s*(Продовжити|Підтвердити|Так|Continue|Yes)\s*$", re.I)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = None
+        try:
+            context = await browser.new_context()
+            page = await context.new_page()
+            page.set_default_timeout(20000)
+
+            await moodle_login_fast(page, username, password)
+            if "/login/" in page.url:
+                raise MoodleError("err_submit_login")
+
+            await page.goto(view_url, wait_until="domcontentloaded")
+
+            # 1) Кнопка/ссылка «Видалити подання» (текст в Moodle именно такой, а не «Видалити завдання»)
+            remove_el = page.get_by_role("button", name=remove_re)
+            if await remove_el.count() == 0:
+                remove_el = page.get_by_role("link", name=remove_re)
+
+            if await remove_el.count() > 0:
+                async with page.expect_navigation():
+                    await remove_el.first.click()
+            else:
+                # Запасной вариант — прямой переход на страницу удаления
+                await page.goto(view_url + "&action=removesubmission", wait_until="domcontentloaded")
+
+            # 2) Страница подтверждения: «Продовжити»
+            confirm = page.get_by_role("button", name=confirm_re)
+            if await confirm.count() > 0:
+                async with page.expect_navigation():
+                    await confirm.first.click()
+            else:
+                submitted_form = await page.evaluate("""() => {
+                    let form = document.querySelector('form[action*="removesubmission"]');
+                    if (form) { form.submit(); return true; }
+                    return false;
+                }""")
+                if not submitted_form:
+                    raise MoodleError("del_error_moodle")
+                await page.wait_for_load_state("domcontentloaded")
+
+            # 3) Проверяем результат: сданных файлов быть не должно
+            await page.goto(view_url, wait_until="domcontentloaded")
+            left = await page.locator('a[href*="assignsubmission_file"]').count()
+            if left > 0:
+                raise MoodleError("del_error_moodle")
+
+        except Exception:
+            try:
+                if page is not None:
+                    await page.screenshot(path="debug_delete.png", full_page=True)  # для диагностики
+            except Exception:
+                pass
+            raise
+        finally:
+            await browser.close()
+
 
 @dp.callback_query(F.data.startswith("deldone_"))
 async def execute_delete_assignment(callback: CallbackQuery, state: FSMContext):
@@ -1433,78 +1616,35 @@ async def execute_delete_assignment(callback: CallbackQuery, state: FSMContext):
     status_msg = await callback.message.edit_text(f"{t['anim_delete']}\n\n", parse_mode="HTML")
     anim_task = asyncio.create_task(run_animation(status_msg, t['anim_delete']))
 
-    assign_url = f"https://moodle.zieit.zp.ua/mod/assign/view.php?id={assign_id}"
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context()
-        page = await context.new_page()
-
+    try:
+        await moodle_remove_submission(username, password, assign_id)
+    except Exception as e:
+        anim_task.cancel()
+        logging.exception("Ошибка удаления работы в Moodle")
+        err_key = e.key if isinstance(e, MoodleError) and e.key == "del_error_moodle" else "del_error"
         try:
-            await page.goto("https://moodle.zieit.zp.ua/login/index.php")
-            await page.fill("#username", username)
-            await page.fill("#password", password)
-            await page.click("#loginbtn")
-            await page.wait_for_timeout(2000)
+            # Сообщения задания НЕ трогаем — просто показываем ошибку и кнопку возврата
+            await status_msg.edit_text(
+                t[err_key],
+                reply_markup=back_to_task_kb(t, assign_id),
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+        return
 
-            await page.goto(assign_url)
-            await page.wait_for_timeout(3000)
+    anim_task.cancel()
 
-            await page.evaluate("""() => {
-                let buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a'));
-                let btn = buttons.find(b => (b.innerText || b.value || '').includes('Видалити завдання'));
-                if (btn) btn.click();
-            }""")
-            await page.wait_for_timeout(3000)
+    # Работа удалена в Moodle — убираем старые сообщения задания и показываем обновлённую карточку
+    data = await state.get_data()
+    await safe_delete_messages(callback.bot, callback.message.chat.id, data.get("task_msg_ids", []))
+    await state.update_data(task_msg_ids=[])
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
-            clicked_continue = await page.evaluate("""() => {
-                let buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.btn'));
-                let found = buttons.find(b => {
-                    let txt = (b.innerText || b.value || '').toLowerCase();
-                    return txt.includes('продовжити') || txt.includes('continue');
-                });
-                if (found) {
-                    found.click();
-                    return true;
-                }
-                let form = document.querySelector('form[action*="removesubmission"]');
-                if (form) {
-                    form.submit();
-                    return true;
-                }
-                return false;
-            }""")
-
-            anim_task.cancel()
-
-            if not clicked_continue:
-                await status_msg.edit_text(t["del_error_moodle"], parse_mode="HTML")
-                await browser.close()
-                return
-
-            await page.wait_for_timeout(4000)
-            await browser.close()
-
-            data = await state.get_data()
-            msg_ids = data.get("task_msg_ids", [])
-            for m_id in msg_ids:
-                try:
-                    await callback.bot.delete_message(chat_id=callback.message.chat.id, message_id=m_id)
-                except:
-                    pass
-            await state.update_data(task_msg_ids=[])
-
-            try:
-                await status_msg.delete()
-            except:
-                pass
-
-            callback.data = f"assign_{assign_id}"
-            await process_assignment_selection(callback, state)
-
-        except Exception as e:
-            anim_task.cancel()
-            await status_msg.edit_text(f"⚠️ <b>Не получилось удалить работу.</b>", parse_mode="HTML")
+    await show_assignment(callback.message, state, assign_id)
 
 async def main():
     bot = Bot(token=TOKEN)
